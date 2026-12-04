@@ -366,6 +366,7 @@ private fun RudApp(vm: ChatViewModel, state: UiState) {
     }
     var showVisionDialog by rememberSaveable { mutableStateOf(false) }
     var viewerPath by rememberSaveable { mutableStateOf<String?>(null) }
+    var showEditor by rememberSaveable { mutableStateOf(false) }
 
     fun deleteWithUndo(id: String) {
         if (!vm.deleteConversation(id)) return
@@ -435,6 +436,7 @@ private fun RudApp(vm: ChatViewModel, state: UiState) {
     }
 
     viewerPath?.let { path -> ImageViewer(path) { viewerPath = null } }
+    if (showEditor) ProjectEditorDialog(chatBusy = state.generating, onClose = { showEditor = false })
 
     Box(Modifier.fillMaxSize()) {
         ModalNavigationDrawer(
@@ -458,7 +460,11 @@ private fun RudApp(vm: ChatViewModel, state: UiState) {
                         onDelete = { id -> deleteWithUndo(id) },
                         onDeleteLegacy = { vm.deleteLegacyModel() },
                         onVision = { showVisionDialog = true },
-                        onToggleThinking = { vm.setShowThinking(it) }
+                        onToggleThinking = { vm.setShowThinking(it) },
+                        onEditor = {
+                            showEditor = true
+                            scope.launch { drawerState.close() }
+                        }
                     )
                 }
             }
@@ -1558,7 +1564,8 @@ private fun HistoryDrawer(
     onDelete: (String) -> Unit,
     onDeleteLegacy: () -> Unit,
     onVision: () -> Unit,
-    onToggleThinking: (Boolean) -> Unit
+    onToggleThinking: (Boolean) -> Unit,
+    onEditor: () -> Unit
 ) {
     val dateFormat = remember { SimpleDateFormat("dd/MM HH:mm", Locale("pt", "BR")) }
     var confirmLegacy by remember { mutableStateOf(false) }
@@ -1693,6 +1700,23 @@ private fun HistoryDrawer(
             }
         }
 
+        Spacer(Modifier.height(10.dp))
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(16.dp))
+                .border(1.dp, Violet.copy(alpha = 0.35f), RoundedCornerShape(16.dp))
+                .clickable(onClick = onEditor)
+                .padding(horizontal = 14.dp, vertical = 10.dp)
+        ) {
+            Text("🛠️", fontSize = 20.sp)
+            Spacer(Modifier.width(10.dp))
+            Column {
+                Text("Editor de apps", color = TextWhite, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                Text("A IA modifica o código dos seus apps", color = Muted, fontSize = 11.sp)
+            }
+        }
         Spacer(Modifier.height(10.dp))
         Row(
             verticalAlignment = Alignment.CenterVertically,
