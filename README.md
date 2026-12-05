@@ -29,6 +29,13 @@ Assistente de IA que roda 100% no celular (Android), usando o modelo local
 - A foto é analisada pelo leitor de imagens no próprio celular e a descrição
   é entregue ao Qwen3, que responde em português. Leva de 20 a 60 segundos.
 
+## Editor de APK
+
+- No menu lateral, abra **Editor de APK** e selecione diretamente um arquivo `.apk` de até **1 GB**.
+- A IA só edita arquivos de texto pequenos encontrados dentro do pacote. APKs prontos normalmente têm código e recursos compilados; nesse caso, o código-fonte continua necessário para alterações completas.
+- Confira cada sugestão antes de aplicar. **Salvar APK** cria uma cópia nova e assinada, sem alterar o original.
+- A cópia usa uma assinatura local diferente da do APK original. O Android pode exigir desinstalar o original antes de instalar a modificação; faça backup dos seus dados antes.
+
 ## Importante
 
 - Identificador do app: `com.rudia.ia`. **Não mude**: o Android trata outro

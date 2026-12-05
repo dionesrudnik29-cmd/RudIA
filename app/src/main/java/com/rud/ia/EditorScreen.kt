@@ -2,6 +2,7 @@ package com.rud.ia
 
 import android.app.Application
 import android.net.Uri
+import android.provider.OpenableColumns
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -21,7 +22,6 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
@@ -50,6 +50,7 @@ import androidx.compose.ui.window.DialogProperties
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import androidx.lifecycle.viewmodel.compose.viewModel
+import java.io.File
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -62,17 +63,17 @@ import kotlinx.coroutines.withContext
 
 data class EditorState(
     val projectName: String? = null,
-    val files: List<ProjectFile> = emptyList(),
+    val entries: List<ApkEntry> = emptyList(),
     val selected: String? = null,
+    val selectedText: String? = null,
     val busy: String? = null,
     val generating: Boolean = false,
     val proposal: String? = null,
-    val changed: Set<String> = emptySet(),
+    val changed: Map<String, String> = emptyMap(),
     val error: String? = null,
     val info: String? = null
 ) {
-    val editable get() = files.filter { ProjectEditor.isEditable(it.path, it.bytes.size) }
-    val selectedText get() = files.firstOrNull { it.path == selected }?.let { String(it.bytes, Charsets.UTF_8) }
+    val editable get() = entries.filter { it.editable }
 }
 
 class EditorViewModel(app: Application) : AndroidViewModel(app) {
@@ -80,28 +81,63 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
     private val _state = MutableStateFlow(EditorState())
     val state: StateFlow<EditorState> = _state.asStateFlow()
     private var job: Job? = null
+    private var sourceApk: File? = null
 
     fun open(uri: Uri, name: String) {
-        if (_state.value.generating) return
-        _state.update { it.copy(busy = "Abrindo o projeto…", error = null) }
+        if (_state.value.generating || _state.value.busy != null) return
+        _state.update { it.copy(busy = "Abrindo o APK…", error = null, info = null) }
         viewModelScope.launch {
+            val resolver = getApplication<Application>().contentResolver
+            val destination = File(getApplication<Application>().cacheDir, "editor-${System.nanoTime()}.apk")
             try {
-                val files = withContext(Dispatchers.IO) {
-                    getApplication<Application>().contentResolver.openInputStream(uri)?.use { ProjectEditor.readZip(it) }
-                        ?: throw ModelException("Não foi possível abrir o arquivo.")
+                withContext(Dispatchers.IO) {
+                    val declaredSize = resolver.query(uri, arrayOf(OpenableColumns.SIZE), null, null, null)?.use { cursor ->
+                        if (cursor.moveToFirst() && !cursor.isNull(0)) cursor.getLong(0) else -1L
+                    } ?: -1L
+                    if (declaredSize > ProjectEditor.MAX_APK_BYTES) ProjectEditor.checkApkSize(declaredSize)
+                    val input = resolver.openInputStream(uri) ?: throw ModelException("Não foi possível abrir o arquivo.")
+                    ProjectEditor.copyApk(input, destination)
+                    val entries = ProjectEditor.inspectApk(destination)
+                    val old = sourceApk
+                    sourceApk = destination
+                    old?.delete()
+                    _state.value = EditorState(
+                        projectName = name,
+                        entries = entries,
+                        info = if (entries.none { it.editable })
+                            "Esse APK não tem textos compatíveis para editar. O código e os recursos dele estão compilados." else null
+                    )
                 }
-                _state.value = EditorState(projectName = name, files = files,
-                    info = if (files.none { ProjectEditor.isEditable(it.path, it.bytes.size) })
-                        "Nenhum arquivo de código pequeno o bastante para editar foi encontrado." else null)
-            } catch (e: CancellationException) { throw e } catch (e: Throwable) {
-                _state.update { it.copy(busy = null, error = e.message ?: "Falha ao abrir o projeto.") }
+            } catch (e: CancellationException) {
+                destination.delete()
+                throw e
+            } catch (e: Throwable) {
+                destination.delete()
+                _state.update { it.copy(busy = null, error = e.message ?: "Falha ao abrir o APK.") }
             }
         }
     }
 
     fun select(path: String?) {
-        if (_state.value.generating) return
-        _state.update { it.copy(selected = path, proposal = null, error = null) }
+        if (_state.value.generating || (_state.value.busy != null && path != null)) return
+        if (path == null) {
+            _state.update { it.copy(selected = null, selectedText = null, proposal = null, error = null, busy = null) }
+            return
+        }
+        val source = sourceApk ?: return
+        _state.update { it.copy(selected = path, selectedText = null, proposal = null, error = null, busy = "Lendo o arquivo…") }
+        viewModelScope.launch {
+            try {
+                val text = withContext(Dispatchers.IO) {
+                    _state.value.changed[path] ?: ProjectEditor.readText(source, path)
+                }
+                _state.update {
+                    if (it.selected == path) it.copy(selectedText = text, busy = null) else it
+                }
+            } catch (e: Throwable) {
+                _state.update { if (it.selected == path) it.copy(busy = null, error = e.message ?: "Falha ao ler o arquivo.") else it }
+            }
+        }
     }
 
     fun ask(request: String) {
@@ -109,7 +145,10 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
         val path = s.selected ?: return
         val content = s.selectedText ?: return
         if (request.isBlank() || s.generating) return
-        if (!engine.isLoaded) { _state.update { it.copy(error = "A IA ainda não está pronta. Aguarde ela carregar na tela de conversa.") }; return }
+        if (!engine.isLoaded) {
+            _state.update { it.copy(error = "A IA ainda não está pronta. Aguarde ela carregar na tela de conversa.") }
+            return
+        }
         _state.update { it.copy(generating = true, proposal = "", error = null) }
         job = viewModelScope.launch {
             try {
@@ -120,14 +159,19 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
                     if (maxNew < engine.countTokens(content) + 32) {
                         throw ModelException("Esse arquivo é grande demais para a IA do celular reescrever. Escolha um arquivo menor.")
                     }
-                    val raw = engine.generate(prompt, maxNew) { partial -> _state.update { it.copy(proposal = ProjectEditor.extractCode(partial)) } }
+                    val raw = engine.generate(prompt, maxNew) { partial ->
+                        _state.update { it.copy(proposal = ProjectEditor.extractCode(partial)) }
+                    }
                     ProjectEditor.extractCode(raw)
                 }
                 _state.update {
                     if (result.isBlank()) it.copy(proposal = null, error = "A IA não devolveu o arquivo. Tente explicar o pedido de outro jeito.")
                     else it.copy(proposal = result)
                 }
-            } catch (e: CancellationException) { engine.stop(); throw e } catch (e: Throwable) {
+            } catch (e: CancellationException) {
+                engine.stop()
+                throw e
+            } catch (e: Throwable) {
                 _state.update { it.copy(proposal = null, error = e.message ?: "Falha ao gerar a alteração.") }
             } finally {
                 _state.update { it.copy(generating = false) }
@@ -142,29 +186,56 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
         val path = s.selected ?: return
         val text = s.proposal ?: return
         if (s.generating) return
-        _state.update { it.copy(files = ProjectEditor.replace(it.files, path, text), proposal = null, changed = it.changed + path, info = "Alteração aplicada. Salve o projeto para guardar.") }
+        _state.update {
+            it.copy(
+                selectedText = text,
+                proposal = null,
+                changed = it.changed + (path to text),
+                info = "Alteração aplicada. Toque em Salvar APK para guardar a cópia."
+            )
+        }
     }
 
     fun discard() = _state.update { it.copy(proposal = null) }
 
     fun save(uri: Uri) {
-        val files = _state.value.files
+        if (_state.value.generating || _state.value.busy != null) return
+        val source = sourceApk ?: return
+        val replacements = _state.value.changed
+        val cache = getApplication<Application>().cacheDir
+        val unsigned = File(cache, "editor-unsigned.apk")
+        val signed = File(cache, "editor-signed.apk")
+        val keyStore = File(getApplication<Application>().filesDir, "editor-signing.p12")
         viewModelScope.launch {
+            _state.update { it.copy(busy = "Salvando e assinando o APK…", error = null) }
             try {
                 withContext(Dispatchers.IO) {
-                    getApplication<Application>().contentResolver.openOutputStream(uri, "w")?.use { ProjectEditor.writeZip(files, it) }
-                        ?: throw ModelException("Não foi possível salvar.")
+                    ProjectEditor.writeApk(source, replacements, unsigned)
+                    ProjectEditor.signApk(unsigned, signed, keyStore)
+                    getApplication<Application>().contentResolver.openOutputStream(uri, "w")?.use { output ->
+                        signed.inputStream().use { input -> input.copyTo(output, 128 * 1024) }
+                    } ?: throw ModelException("Não foi possível salvar.")
                 }
-                _state.update { it.copy(info = "Projeto salvo! O ZIP original não foi alterado. ✅") }
+                _state.update { it.copy(busy = null, info = "APK editado e assinado! O original não foi alterado. ✅") }
+            } catch (e: CancellationException) {
+                _state.update { it.copy(busy = null) }
+                throw e
             } catch (e: Throwable) {
-                _state.update { it.copy(error = e.message ?: "Falha ao salvar.") }
+                _state.update { it.copy(busy = null, error = e.message ?: "Falha ao salvar o APK.") }
+            } finally {
+                unsigned.delete()
+                signed.delete()
             }
         }
     }
 
     fun consumeInfo() = _state.update { it.copy(info = null) }
 
-    override fun onCleared() { if (_state.value.generating) engine.stop(); super.onCleared() }
+    override fun onCleared() {
+        if (_state.value.generating) engine.stop()
+        sourceApk?.delete()
+        super.onCleared()
+    }
 }
 
 private val EBg = Color(0xFF0B0714)
@@ -182,9 +253,9 @@ fun ProjectEditorDialog(chatBusy: Boolean, onClose: () -> Unit, vm: EditorViewMo
     val s by vm.state.collectAsState()
     var request by remember { mutableStateOf("") }
     val openLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-        if (uri != null) vm.open(uri, uri.lastPathSegment?.substringAfterLast('/') ?: "projeto.zip")
+        if (uri != null) vm.open(uri, uri.lastPathSegment?.substringAfterLast('/') ?: "app.apk")
     }
-    val saveLauncher = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/zip")) { uri ->
+    val saveLauncher = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/vnd.android.package-archive")) { uri ->
         if (uri != null) vm.save(uri)
     }
     BackHandler { if (s.selected != null) vm.select(null) else onClose() }
@@ -193,8 +264,8 @@ fun ProjectEditorDialog(chatBusy: Boolean, onClose: () -> Unit, vm: EditorViewMo
         Column(Modifier.fillMaxSize().background(EBg).safeDrawingPadding().imePadding().padding(16.dp)) {
             Row {
                 Column(Modifier.weight(1f)) {
-                    Text("🛠️ Editor de apps", color = EText, fontSize = 20.sp, fontWeight = FontWeight.Black)
-                    Text(s.projectName ?: "Abra o ZIP do código de um app seu", color = EMuted, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Text("🛠️ Editor de APK", color = EText, fontSize = 20.sp, fontWeight = FontWeight.Black)
+                    Text(s.projectName ?: "Abra um APK direto do celular • até 1 GB", color = EMuted, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
                 Pill(if (s.selected != null) "Voltar" else "Fechar", filled = false) { if (s.selected != null) vm.select(null) else onClose() }
             }
@@ -206,19 +277,38 @@ fun ProjectEditorDialog(chatBusy: Boolean, onClose: () -> Unit, vm: EditorViewMo
             val selectedText = s.selectedText
             if (s.selected == null || selectedText == null) {
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Pill("Abrir projeto (.zip)", filled = true, modifier = Modifier.weight(1f)) { openLauncher.launch(arrayOf("application/zip", "application/x-zip-compressed", "*/*")) }
-                    if (s.files.isNotEmpty()) Pill("Salvar ZIP", filled = false) { saveLauncher.launch((s.projectName ?: "projeto").removeSuffix(".zip") + "-editado.zip") }
+                    Pill("Abrir APK", filled = true, modifier = Modifier.weight(1f)) {
+                        openLauncher.launch(arrayOf("application/vnd.android.package-archive", "application/octet-stream", "*/*"))
+                    }
+                    if (s.entries.isNotEmpty()) Pill("Salvar APK", filled = false) {
+                        saveLauncher.launch((s.projectName ?: "app").removeSuffix(".apk") + "-editado.apk")
+                    }
                 }
                 Spacer(Modifier.height(10.dp))
-                if (s.files.isEmpty()) {
-                    Text("Como funciona:\n1. Abra o código-fonte do seu app em ZIP (ex.: baixado do GitHub).\n2. Escolha um arquivo e diga o que mudar.\n3. Confira a sugestão e toque em Aplicar.\n4. Salve o ZIP e gere o APK (por exemplo, enviando ao GitHub).\n\nO arquivo original nunca é alterado. A IA do celular consegue reescrever arquivos de até cerca de 4 mil caracteres.", color = EMuted, fontSize = 13.sp)
+                if (s.entries.isEmpty()) {
+                    Column(Modifier.weight(1f).verticalScroll(rememberScrollState())) {
+                        Text(
+                            "Como funciona:\n1. Baixe um APK que você tem permissão para modificar.\n2. Toque em Abrir APK. O limite é 1 GB.\n3. Escolha um arquivo de texto interno e diga o que mudar.\n4. Confira a sugestão, toque em Aplicar e salve o novo APK assinado.\n\n" +
+                                "Importante: a maioria dos APKs prontos tem código e telas compilados. Nesses casos, talvez não apareça nada editável; para mudar qualquer parte, ainda é necessário o código-fonte. Moedas guardadas no servidor de um jogo não mudam no APK.\n\n" +
+                                "O APK editado usa uma assinatura nova. Para instalar sobre um app com outra assinatura, o Android pode exigir desinstalar o original; faça backup antes.",
+                            color = EMuted,
+                            fontSize = 13.sp
+                        )
+                    }
                 } else {
-                    Text("ARQUIVOS EDITÁVEIS (${s.editable.size})", color = EMuted, fontSize = 11.sp, fontWeight = FontWeight.Bold)
-                    LazyColumn(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                        items(s.editable, key = { it.path }) { f ->
-                            Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).background(EPanel).clickable { vm.select(f.path) }.padding(12.dp)) {
-                                Text(f.path, color = EText, fontSize = 13.sp, modifier = Modifier.weight(1f), maxLines = 2, overflow = TextOverflow.Ellipsis)
-                                if (f.path in s.changed) Text("editado", color = EGreen, fontSize = 11.sp)
+                    Text("ARQUIVOS DE TEXTO EDITÁVEIS (${s.editable.size})", color = EMuted, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                    Spacer(Modifier.height(6.dp))
+                    if (s.editable.isEmpty()) {
+                        Column(Modifier.weight(1f).verticalScroll(rememberScrollState())) {
+                            Text("Nenhum arquivo compatível foi encontrado. Este APK está compilado e a IA não consegue transformar o código dele em texto editável no celular.", color = EMuted, fontSize = 13.sp)
+                        }
+                    } else {
+                        LazyColumn(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            items(s.editable, key = { it.path }) { f ->
+                                Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).background(EPanel).clickable { vm.select(f.path) }.padding(12.dp)) {
+                                    Text(f.path, color = EText, fontSize = 13.sp, modifier = Modifier.weight(1f), maxLines = 2, overflow = TextOverflow.Ellipsis)
+                                    if (f.path in s.changed) Text("editado", color = EGreen, fontSize = 11.sp)
+                                }
                             }
                         }
                     }
@@ -246,7 +336,9 @@ fun ProjectEditorDialog(chatBusy: Boolean, onClose: () -> Unit, vm: EditorViewMo
                     }
                     else -> {
                         TextField(
-                            value = request, onValueChange = { request = it }, modifier = Modifier.fillMaxWidth().heightIn(max = 140.dp),
+                            value = request,
+                            onValueChange = { request = it },
+                            modifier = Modifier.fillMaxWidth().heightIn(max = 140.dp),
                             placeholder = { Text("Ex.: comece o jogador com 99999 moedas", color = EMuted) },
                             colors = TextFieldDefaults.colors(focusedContainerColor = EHigh, unfocusedContainerColor = EHigh, focusedTextColor = EText, unfocusedTextColor = EText, cursorColor = ENeon)
                         )

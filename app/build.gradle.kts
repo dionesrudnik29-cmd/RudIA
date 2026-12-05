@@ -22,8 +22,8 @@ android {
         applicationId = "com.rudia.ia"
         minSdk = 24
         targetSdk = 34
-        versionCode = 8
-        versionName = "2.5"
+        versionCode = 9
+        versionName = "2.6"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
         ndk {
@@ -100,6 +100,9 @@ dependencies {
     debugImplementation("androidx.compose.ui:ui-tooling")
 
     implementation("com.google.android.material:material:1.12.0")
+    // Assina localmente a cópia editada; a assinatura antiga do APK é substituída.
+    implementation("com.android.tools.build:apksig:8.3.2")
+    implementation("org.bouncycastle:bcpkix-jdk18on:1.78.1")
     // Removido: com.google.mediapipe:tasks-genai (não era usado e aumentava o APK).
 
     testImplementation("junit:junit:4.13.2")

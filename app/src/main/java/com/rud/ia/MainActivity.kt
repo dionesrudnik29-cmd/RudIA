@@ -1713,7 +1713,7 @@ private fun HistoryDrawer(
             Text("🛠️", fontSize = 20.sp)
             Spacer(Modifier.width(10.dp))
             Column {
-                Text("Editor de apps", color = TextWhite, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                Text("Editor de APK • até 1 GB", color = TextWhite, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
                 Text("A IA modifica o código dos seus apps", color = Muted, fontSize = 11.sp)
             }
         }

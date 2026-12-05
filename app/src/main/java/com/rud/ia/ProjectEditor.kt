@@ -1,83 +1,297 @@
 package com.rud.ia
 
+import com.android.apksig.ApkSigner
+import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
+import java.io.File
+import java.io.FileInputStream
+import java.io.FileOutputStream
+import java.io.FilterOutputStream
 import java.io.InputStream
 import java.io.OutputStream
+import java.math.BigInteger
+import java.nio.ByteBuffer
+import java.nio.charset.CharacterCodingException
+import java.nio.charset.CodingErrorAction
+import java.security.KeyPairGenerator
+import java.security.KeyStore
+import java.security.SecureRandom
+import java.security.cert.CertificateFactory
+import java.security.cert.X509Certificate
+import java.util.Date
+import java.util.zip.CRC32
 import java.util.zip.ZipEntry
-import java.util.zip.ZipInputStream
+import java.util.zip.ZipFile
+import java.util.zip.ZipException
 import java.util.zip.ZipOutputStream
+import javax.security.auth.x500.X500Principal
+import org.bouncycastle.asn1.x500.X500Name
+import org.bouncycastle.cert.jcajce.JcaX509v3CertificateBuilder
+import org.bouncycastle.operator.jcajce.JcaContentSignerBuilder
 
-/** Um arquivo dentro do projeto (ZIP) aberto no editor. */
-class ProjectFile(val path: String, val bytes: ByteArray)
+/** Um item do APK. Somente textos pequenos e legíveis podem ser enviados à IA. */
+data class ApkEntry(val path: String, val size: Long, val editable: Boolean)
 
 /**
- * Funções puras do editor de projetos: ler/gravar ZIP, escolher arquivos de
- * texto editáveis, montar o pedido para a IA e extrair o código da resposta.
+ * Lê e grava APKs sem carregar o pacote inteiro na memória. A IA altera arquivos
+ * de texto internos; a cópia final recebe uma assinatura nova e o original não muda.
  */
 object ProjectEditor {
-
-    const val MAX_ZIP_BYTES = 60L * 1024 * 1024
+    const val MAX_APK_BYTES = 1024L * 1024 * 1024
     const val MAX_EDIT_CHARS = 4000
+    private const val MAX_TEXT_BYTES = MAX_EDIT_CHARS * 2
+    private const val EDITOR_KEY_PASSWORD = "rudia-editor-local"
 
     private val TEXT_EXT = setOf(
-        "kt", "kts", "java", "xml", "json", "gradle", "properties", "txt", "md",
-        "html", "htm", "css", "js", "ts", "tsx", "jsx", "py", "c", "cpp", "h",
-        "yml", "yaml", "toml", "cfg", "ini", "lua", "smali", "csv"
+        "xml", "json", "properties", "txt", "md", "html", "htm", "css", "js",
+        "ts", "tsx", "jsx", "c", "cpp", "h", "yml", "yaml", "toml", "cfg",
+        "ini", "lua", "smali", "csv"
     )
 
-    fun isEditable(path: String, size: Int): Boolean {
-        if (path.endsWith("/") || size <= 0 || size > MAX_EDIT_CHARS * 2) return false
+    fun checkApkSize(size: Long) {
+        if (size > MAX_APK_BYTES) throw ModelException("O APK passa de 1 GB. Escolha um arquivo de até 1 GB.")
+        if (size == 0L) throw ModelException("Esse APK está vazio.")
+    }
+
+    fun isEditable(path: String, size: Long): Boolean {
+        if (path.endsWith("/") || size <= 0 || size > MAX_TEXT_BYTES) return false
         val name = path.substringAfterLast('/')
         val ext = name.substringAfterLast('.', "").lowercase()
         return ext in TEXT_EXT
     }
 
-    /** Lê o ZIP inteiro na memória. Ignora caminhos perigosos ("../"). */
-    fun readZip(input: InputStream): List<ProjectFile> {
-        val files = ArrayList<ProjectFile>()
+    /** Copia no máximo 1 GB para o armazenamento privado, em blocos pequenos. */
+    fun copyApk(input: InputStream, destination: File) {
         var total = 0L
-        ZipInputStream(input).use { zip ->
-            val buffer = ByteArray(64 * 1024)
-            while (true) {
-                val entry = zip.nextEntry ?: break
-                val name = entry.name.replace('\\', '/')
-                if (entry.isDirectory || name.startsWith("/") || name.split('/').any { it == ".." }) continue
-                val out = ByteArrayOutputStream()
-                while (true) {
-                    val n = zip.read(buffer)
-                    if (n < 0) break
-                    total += n
-                    if (total > MAX_ZIP_BYTES) throw ModelException("O projeto é grande demais (limite de 60 MB).")
-                    out.write(buffer, 0, n)
+        try {
+            input.use { source ->
+                FileOutputStream(destination).use { output ->
+                    val buffer = ByteArray(128 * 1024)
+                    while (true) {
+                        val n = source.read(buffer)
+                        if (n < 0) break
+                        total += n
+                        if (total > MAX_APK_BYTES) {
+                            throw ModelException("O APK passa de 1 GB. Escolha um arquivo de até 1 GB.")
+                        }
+                        output.write(buffer, 0, n)
+                    }
                 }
-                files += ProjectFile(name, out.toByteArray())
             }
-        }
-        if (files.isEmpty()) throw ModelException("Esse arquivo não é um ZIP de projeto válido.")
-        return files
-    }
-
-    fun writeZip(files: List<ProjectFile>, output: OutputStream) {
-        ZipOutputStream(output).use { zip ->
-            for (f in files) {
-                zip.putNextEntry(ZipEntry(f.path))
-                zip.write(f.bytes)
-                zip.closeEntry()
-            }
+            checkApkSize(total)
+        } catch (t: Throwable) {
+            destination.delete()
+            throw t
         }
     }
 
-    fun replace(files: List<ProjectFile>, path: String, text: String): List<ProjectFile> =
-        files.map { if (it.path == path) ProjectFile(path, text.toByteArray(Charsets.UTF_8)) else it }
+    /** Examina o APK e testa os candidatos para não mostrar XML binário como texto. */
+    fun inspectApk(file: File): List<ApkEntry> {
+        try {
+            ZipFile(file).use { zip ->
+                val result = ArrayList<ApkEntry>()
+                var hasManifest = false
+                val entries = zip.entries()
+                while (entries.hasMoreElements()) {
+                    val entry = entries.nextElement()
+                    val path = safePath(entry) ?: continue
+                    if (entry.isDirectory) continue
+                    if (path == "AndroidManifest.xml") hasManifest = true
+                    val size = entry.size
+                    val editable = isEditable(path, size) && readText(zip, entry) != null
+                    result += ApkEntry(path, size, editable)
+                }
+                if (!hasManifest) throw ModelException("Esse arquivo não tem a estrutura de um APK Android.")
+                return result
+            }
+        } catch (e: ModelException) {
+            throw e
+        } catch (e: ZipException) {
+            throw ModelException("Não foi possível ler esse APK. Ele pode estar incompleto ou protegido.")
+        } catch (e: Exception) {
+            throw ModelException("Não foi possível abrir esse APK: ${e.message ?: "arquivo inválido"}")
+        }
+    }
+
+    fun readText(file: File, path: String): String {
+        try {
+            ZipFile(file).use { zip ->
+                val entry = zip.getEntry(path) ?: throw ModelException("O arquivo interno não foi encontrado.")
+                return readText(zip, entry)
+                    ?: throw ModelException("Esse arquivo está em formato binário e não pode ser editado como texto.")
+            }
+        } catch (e: ModelException) {
+            throw e
+        } catch (e: Exception) {
+            throw ModelException("Falha ao ler $path.")
+        }
+    }
+
+    private fun readText(zip: ZipFile, entry: ZipEntry): String? {
+        if (!isEditable(entry.name, entry.size)) return null
+        val bytes = zip.getInputStream(entry).use { it.readBytesLimited(MAX_TEXT_BYTES) }
+        if (bytes.any { it == 0.toByte() }) return null
+        return try {
+            val decoder = Charsets.UTF_8.newDecoder()
+                .onMalformedInput(CodingErrorAction.REPORT)
+                .onUnmappableCharacter(CodingErrorAction.REPORT)
+            decoder.decode(ByteBuffer.wrap(bytes)).toString().takeIf { it.length <= MAX_EDIT_CHARS }
+        } catch (_: CharacterCodingException) {
+            null
+        }
+    }
+
+    private fun InputStream.readBytesLimited(limit: Int): ByteArray {
+        val out = ByteArrayOutputStream()
+        val buffer = ByteArray(8192)
+        var total = 0
+        while (total <= limit) {
+            val n = read(buffer, 0, minOf(buffer.size, limit + 1 - total))
+            if (n < 0) break
+            total += n
+            out.write(buffer, 0, n)
+        }
+        if (total > limit) throw ModelException("Esse arquivo interno é grande demais para a IA.")
+        return out.toByteArray()
+    }
+
+    /**
+     * Regrava o APK em streaming. Entradas armazenadas continuam sem compressão;
+     * bibliotecas nativas e resources.arsc recebem o alinhamento exigido pelo Android.
+     */
+    fun writeApk(source: File, replacements: Map<String, String>, destination: File) {
+        try {
+            ZipFile(source).use { zip ->
+                CountingOutputStream(FileOutputStream(destination)).use { counted ->
+                    ZipOutputStream(counted).use { output ->
+                        val entries = zip.entries()
+                        while (entries.hasMoreElements()) {
+                            val original = entries.nextElement()
+                            val path = safePath(original) ?: continue
+                            if (original.isDirectory || isOldSignature(path)) continue
+                            val replacement = replacements[path]
+                            val outEntry = ZipEntry(path)
+                            if (original.time >= 0) outEntry.time = original.time
+                            if (replacement != null) {
+                                outEntry.method = ZipEntry.DEFLATED
+                                output.putNextEntry(outEntry)
+                                output.write(replacement.toByteArray(Charsets.UTF_8))
+                            } else {
+                                outEntry.method = original.method
+                                if (original.method == ZipEntry.STORED) {
+                                    outEntry.size = original.size
+                                    outEntry.compressedSize = original.size
+                                    outEntry.crc = original.crc
+                                    alignmentExtra(path, counted.count)?.let { outEntry.extra = it }
+                                }
+                                output.putNextEntry(outEntry)
+                                zip.getInputStream(original).use { input -> input.copyTo(output, 128 * 1024) }
+                            }
+                            output.closeEntry()
+                        }
+                    }
+                }
+            }
+        } catch (t: Throwable) {
+            destination.delete()
+            throw t
+        }
+    }
+
+    /** Assina a cópia com uma chave privada criada e guardada apenas neste app. */
+    fun signApk(unsigned: File, signed: File, keyStoreFile: File) {
+        signed.delete()
+        val (key, certificate) = loadOrCreateEditorKey(keyStoreFile)
+        val config = ApkSigner.SignerConfig.Builder("RudIAEditor", key, listOf(certificate)).build()
+        try {
+            ApkSigner.Builder(listOf(config))
+                .setInputApk(unsigned)
+                .setOutputApk(signed)
+                .setMinSdkVersion(24)
+                .setV1SigningEnabled(true)
+                .setV2SigningEnabled(true)
+                .setV3SigningEnabled(true)
+                .build()
+                .sign()
+        } catch (t: Throwable) {
+            signed.delete()
+            throw t
+        }
+    }
+
+    @Synchronized
+    private fun loadOrCreateEditorKey(file: File): Pair<java.security.PrivateKey, X509Certificate> {
+        val password = EDITOR_KEY_PASSWORD.toCharArray()
+        val store = KeyStore.getInstance("PKCS12")
+        if (file.exists() && file.length() > 0) {
+            FileInputStream(file).use { store.load(it, password) }
+            val alias = store.aliases().nextElement()
+            val key = store.getKey(alias, password) as java.security.PrivateKey
+            return key to store.getCertificate(alias) as X509Certificate
+        }
+        store.load(null, password)
+        val generator = KeyPairGenerator.getInstance("RSA")
+        generator.initialize(2048, SecureRandom())
+        val pair = generator.generateKeyPair()
+        val now = System.currentTimeMillis()
+        val name = X500Name("CN=Rud IA APK Editor")
+        val holder = JcaX509v3CertificateBuilder(
+            name,
+            BigInteger(64, SecureRandom()),
+            Date(now - 24L * 60 * 60 * 1000),
+            Date(now + 3650L * 24 * 60 * 60 * 1000),
+            name,
+            pair.public
+        ).build(JcaContentSignerBuilder("SHA256withRSA").build(pair.private))
+        val certificate = CertificateFactory.getInstance("X.509")
+            .generateCertificate(ByteArrayInputStream(holder.encoded)) as X509Certificate
+        store.setKeyEntry("editor", pair.private, password, arrayOf(certificate))
+        file.parentFile?.mkdirs()
+        FileOutputStream(file).use { store.store(it, password) }
+        return pair.private to certificate
+    }
+
+    private fun safePath(entry: ZipEntry): String? {
+        val path = entry.name.replace('\\', '/')
+        return path.takeUnless {
+            it.isBlank() || it.startsWith("/") || it.split('/').any { part -> part == ".." }
+        }
+    }
+
+    private fun isOldSignature(path: String): Boolean {
+        val upper = path.uppercase()
+        if (!upper.startsWith("META-INF/")) return false
+        val name = upper.substringAfterLast('/')
+        return name == "MANIFEST.MF" || name.endsWith(".SF") || name.endsWith(".RSA") ||
+            name.endsWith(".DSA") || name.endsWith(".EC")
+    }
+
+    private fun alignmentExtra(path: String, offset: Long): ByteArray? {
+        val alignment = when {
+            path.endsWith(".so") && path.startsWith("lib/") -> 4096
+            path == "resources.arsc" -> 4
+            else -> return null
+        }
+        val nameLength = path.toByteArray(Charsets.UTF_8).size
+        var extraLength = (alignment - ((offset + 30 + nameLength) % alignment)).toInt() % alignment
+        if (extraLength in 1..3) extraLength += alignment
+        if (extraLength == 0) return null
+        val extra = ByteArray(extraLength)
+        extra[0] = 0x35
+        extra[1] = 0xD9.toByte()
+        val payload = extraLength - 4
+        extra[2] = (payload and 0xFF).toByte()
+        extra[3] = ((payload ushr 8) and 0xFF).toByte()
+        return extra
+    }
 
     fun buildPrompt(path: String, content: String, request: String): String =
-        "<|im_start|>system\nVocê é um programador experiente. Modifique o arquivo do projeto do usuário " +
+        "<|im_start|>system\nVocê é um programador experiente. Modifique o arquivo de texto do APK do usuário " +
             "conforme o pedido. Responda SOMENTE com o arquivo completo modificado, dentro de um único bloco ```, " +
-            "sem explicações e sem omitir partes.<|im_end|>\n" +
+            "sem explicações e sem omitir partes. Não invente alterações em arquivos que não foram fornecidos.<|im_end|>\n" +
             "<|im_start|>user\nArquivo: $path\n```\n$content\n```\n\nPedido: ${request.trim()}<|im_end|>\n" +
             "<|im_start|>assistant\n<think>\n\n</think>\n\n"
 
-    /** Pega o conteúdo do primeiro bloco ``` da resposta (ou o texto todo). */
     fun extractCode(raw: String): String {
         val text = PromptBuilder.clean(raw)
         val start = text.indexOf("```")
@@ -86,5 +300,20 @@ object ProjectEditor {
         val end = text.indexOf("```", bodyStart)
         val body = if (end < 0) text.substring(bodyStart) else text.substring(bodyStart, end)
         return body.trimEnd('\n', ' ') + "\n"
+    }
+
+    private class CountingOutputStream(output: OutputStream) : FilterOutputStream(output) {
+        var count: Long = 0
+            private set
+
+        override fun write(value: Int) {
+            out.write(value)
+            count++
+        }
+
+        override fun write(buffer: ByteArray, offset: Int, length: Int) {
+            out.write(buffer, offset, length)
+            count += length
+        }
     }
 }
