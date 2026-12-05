@@ -1,8 +1,6 @@
 package com.rud.ia
 
 import com.android.apksig.ApkVerifier
-import java.io.ByteArrayInputStream
-import java.io.ByteArrayOutputStream
 import java.io.File
 import java.util.zip.CRC32
 import java.util.zip.ZipEntry
@@ -45,7 +43,7 @@ class ProjectEditorTest {
             assertEquals(ZipEntry.STORED, zip.getEntry("resources.arsc").method)
             assertEquals(ZipEntry.STORED, zip.getEntry("lib/arm64-v8a/libgame.so").method)
             assertNull(zip.getEntry("META-INF/OLD.SF"))
-            assertTrue(byteArrayOf(1, 2, 3).contentEquals(zip.getInputStream(zip.getEntry("AndroidManifest.xml")).readBytes()))
+            assertTrue(byteArrayOf(3, 0, 8, 0).contentEquals(zip.getInputStream(zip.getEntry("AndroidManifest.xml")).readBytes()))
         }
         assertEquals("{\"moedas\":10}\n", ProjectEditor.readText(source, "assets/config.json"))
     }

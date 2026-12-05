@@ -1714,7 +1714,7 @@ private fun HistoryDrawer(
             Spacer(Modifier.width(10.dp))
             Column {
                 Text("Editor de APK • até 1 GB", color = TextWhite, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
-                Text("A IA modifica o código dos seus apps", color = Muted, fontSize = 11.sp)
+                Text("A IA edita textos dentro de um APK", color = Muted, fontSize = 11.sp)
             }
         }
         Spacer(Modifier.height(10.dp))
