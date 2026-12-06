@@ -290,6 +290,61 @@ object ProjectEditor {
             "<|im_start|>user\nArquivo: $path\n```\n$content\n```\n\nPedido: ${request.trim()}<|im_end|>\n" +
             "<|im_start|>assistant\n<think>\n\n</think>\n\n"
 
+    private val SYNONYMS = mapOf(
+        "moeda" to listOf("coin", "coins", "gold", "money", "cash", "gem", "gems", "diamond", "currency"),
+        "dinheiro" to listOf("money", "cash", "coin", "gold", "currency"),
+        "ouro" to listOf("gold", "coin"),
+        "diamante" to listOf("diamond", "gem", "gems"),
+        "vida" to listOf("life", "lives", "health", "hp"),
+        "energia" to listOf("energy", "stamina"),
+        "nome" to listOf("name", "app_name", "label", "title"),
+        "titulo" to listOf("title", "name", "label"),
+        "cor" to listOf("color", "colour", "theme"),
+        "nivel" to listOf("level", "lvl"),
+        "fase" to listOf("level", "stage"),
+        "pontos" to listOf("score", "points"),
+        "anuncio" to listOf("ad", "ads", "admob", "banner"),
+        "velocidade" to listOf("speed", "velocity"),
+        "dano" to listOf("damage", "attack", "dmg"),
+        "preco" to listOf("price", "cost"),
+        "texto" to listOf("text", "string", "label")
+    )
+
+    private fun normalize(s: String) = java.text.Normalizer.normalize(s.lowercase(), java.text.Normalizer.Form.NFD)
+        .replace(Regex("\\p{M}+"), "")
+
+    /** Palavras de busca do pedido, incluindo equivalentes em inglês. */
+    fun searchTerms(request: String): Set<String> {
+        val words = normalize(request).split(Regex("[^a-z0-9_]+")).filter { it.length >= 3 }
+        val terms = LinkedHashSet<String>()
+        for (w in words) {
+            terms += w
+            val root = w.removeSuffix("s")
+            SYNONYMS[root]?.let { terms += it }
+            SYNONYMS[w]?.let { terms += it }
+        }
+        return terms
+    }
+
+    /** Escolhe o arquivo de texto do APK que mais tem relação com o pedido. */
+    fun findBestFile(texts: Map<String, String>, request: String): String? {
+        val terms = searchTerms(request)
+        if (terms.isEmpty()) return null
+        var best: String? = null
+        var bestScore = 0
+        for ((path, text) in texts) {
+            val body = normalize(text)
+            val name = normalize(path)
+            var score = 0
+            for (t in terms) {
+                score += Regex(Regex.escape(t)).findAll(body).count().coerceAtMost(20)
+                if (name.contains(t)) score += 5
+            }
+            if (score > bestScore) { bestScore = score; best = path }
+        }
+        return best
+    }
+
     fun extractCode(raw: String): String {
         val text = PromptBuilder.clean(raw)
         val start = text.indexOf("```")

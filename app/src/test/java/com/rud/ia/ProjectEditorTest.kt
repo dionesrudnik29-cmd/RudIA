@@ -66,6 +66,16 @@ class ProjectEditorTest {
     }
 
     @Test
+    fun findsFileFromPortugueseRequest() {
+        val texts = mapOf(
+            "assets/strings.json" to "{\"title\":\"Jogo\"}",
+            "assets/config.json" to "{\"start_coins\":10,\"coins_max\":100}"
+        )
+        assertEquals("assets/config.json", ProjectEditor.findBestFile(texts, "quero 99999 moedas"))
+        assertNull(ProjectEditor.findBestFile(texts, "ok"))
+    }
+
+    @Test
     fun extractsCodeFromFencedAnswer() {
         assertEquals("val a = 1\n", ProjectEditor.extractCode("Aqui:\n```kotlin\nval a = 1\n```\nPronto"))
     }

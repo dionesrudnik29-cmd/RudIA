@@ -140,6 +140,34 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    /** O usuário só diz o que quer; a IA procura o arquivo certo e já faz a alteração. */
+    fun askAnywhere(request: String) {
+        val s = _state.value
+        if (request.isBlank() || s.generating || s.busy != null) return
+        val source = sourceApk ?: return
+        _state.update { it.copy(busy = "Procurando onde fica isso no APK…", error = null, info = null) }
+        viewModelScope.launch {
+            try {
+                val found = withContext(Dispatchers.IO) {
+                    val texts = HashMap<String, String>()
+                    for (e in _state.value.editable.take(3000)) {
+                        val t = _state.value.changed[e.path] ?: runCatching { ProjectEditor.readText(source, e.path) }.getOrNull()
+                        if (t != null) texts[e.path] = t
+                    }
+                    ProjectEditor.findBestFile(texts, request)?.let { it to texts.getValue(it) }
+                }
+                if (found == null) {
+                    _state.update { it.copy(busy = null, error = "Não achei nada sobre isso nos arquivos de texto do APK. Tente outras palavras (ex.: \"coins\", \"gold\") ou escolha um arquivo da lista.") }
+                    return@launch
+                }
+                _state.update { it.copy(busy = null, selected = found.first, selectedText = found.second, proposal = null, info = "Encontrei em ${found.first} 🔎") }
+                ask(request)
+            } catch (e: CancellationException) { throw e } catch (e: Throwable) {
+                _state.update { it.copy(busy = null, error = e.message ?: "Falha ao procurar no APK.") }
+            }
+        }
+    }
+
     fun ask(request: String) {
         val s = _state.value
         val path = s.selected ?: return
@@ -303,6 +331,21 @@ fun ProjectEditorDialog(chatBusy: Boolean, onClose: () -> Unit, vm: EditorViewMo
                             Text("Nenhum arquivo compatível foi encontrado. Este APK está compilado e a IA não consegue transformar o código dele em texto editável no celular.", color = EMuted, fontSize = 13.sp)
                         }
                     } else {
+                        Text("O que você quer mudar? A IA procura o arquivo sozinha.", color = EText, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                        Spacer(Modifier.height(6.dp))
+                        TextField(
+                            value = request,
+                            onValueChange = { request = it },
+                            modifier = Modifier.fillMaxWidth().heightIn(max = 120.dp),
+                            placeholder = { Text("Ex.: comece com 99999 moedas", color = EMuted) },
+                            colors = TextFieldDefaults.colors(focusedContainerColor = EHigh, unfocusedContainerColor = EHigh, focusedTextColor = EText, unfocusedTextColor = EText, cursorColor = ENeon)
+                        )
+                        Spacer(Modifier.height(6.dp))
+                        if (chatBusy) Text("Aguarde a resposta da conversa terminar.", color = EMuted, fontSize = 12.sp)
+                        else Pill("Pedir à IA ✨", filled = true, modifier = Modifier.fillMaxWidth()) { vm.askAnywhere(request) }
+                        Spacer(Modifier.height(10.dp))
+                        Text("Ou escolha um arquivo:", color = EMuted, fontSize = 12.sp)
+                        Spacer(Modifier.height(4.dp))
                         LazyColumn(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                             items(s.editable, key = { it.path }) { f ->
                                 Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).background(EPanel).clickable { vm.select(f.path) }.padding(12.dp)) {
