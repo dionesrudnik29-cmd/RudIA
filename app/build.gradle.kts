@@ -54,6 +54,12 @@ android {
         compose = true
     }
 
+    packaging {
+        resources {
+            excludes += listOf("META-INF/versions/9/OSGI-INF/MANIFEST.MF", "META-INF/BCKEY.DSA", "META-INF/BCKEY.SF")
+        }
+    }
+
     externalNativeBuild {
         cmake {
             path = file("src/main/cpp/CMakeLists.txt")
