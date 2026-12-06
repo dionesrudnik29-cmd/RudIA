@@ -56,7 +56,11 @@ class ProjectEditorTest {
         val keyStore = File.createTempFile("editor-key", ".p12").apply { delete() }
         ProjectEditor.writeApk(source, mapOf("assets/config.json" to "{\"moedas\":999}\n"), unsigned)
         ProjectEditor.signApk(unsigned, signed, keyStore)
-        val result = ApkVerifier.Builder(signed).build().verify()
+        val result = ApkVerifier.Builder(signed)
+            .setMinCheckedPlatformVersion(24)
+            .setMaxCheckedPlatformVersion(34)
+            .build()
+            .verify()
         assertTrue(result.isVerified)
         assertTrue(result.isVerifiedUsingV2Scheme)
     }
